@@ -14,9 +14,15 @@
       - Runs wsl.exe --update
       - Evaluates the update command exit code
       - Verifies that WSL remains operational after the update
+      - Creates a remediation-specific success marker
       - Returns an Intune-compatible exit code and concise result
 
     Installation of WSL is outside the scope of this remediation.
+
+    The success marker is created only after wsl.exe --update completes
+    successfully and post-update validation succeeds. The associated
+    detection script uses this marker to prevent the remediation from
+    immediately running again.
 
 .EXIT CODES
     0 = WSL update completed successfully or is not applicable
@@ -24,10 +30,12 @@
         - The installed WSL implementation does not return version information
         - wsl.exe --update completed successfully
         - Post-update validation completed successfully
+        - The successful remediation marker was created
 
     1 = WSL update failed
         - wsl.exe --update returned a nonzero exit code
         - Post-update validation failed
+        - The successful remediation marker could not be created
         - An unexpected remediation error occurred
 
 .NOTES
@@ -36,6 +44,14 @@
 
     wsl.exe --update is responsible for determining whether an update
     is available and applying it.
+
+    A successful remediation creates the following marker:
+
+    C:\ProgramData\InfoTechEngineered\Remediations\
+        WSLPlatformUpdate\LastSuccessfulRemediation.marker
+
+    The marker is intentionally created only after the complete
+    remediation process succeeds.
 #>
 
 [CmdletBinding()]
@@ -48,7 +64,21 @@ $env:WSL_UTF8 = '1'
 $WslExe = Join-Path $env:SystemRoot 'System32\wsl.exe'
 
 # ============================================================
+# REMEDIATION MARKER CONFIGURATION
+#
+# This marker is specific to the WSL Platform Update
+# remediation.
+#
+# The marker is created/updated only after wsl.exe --update
+# and post-update validation both complete successfully.
+# ============================================================
+
+$MarkerDirectory = Join-Path $env:ProgramData 'InfoTechEngineered\Remediations\WSLPlatformUpdate'
+$MarkerFile = Join-Path $MarkerDirectory 'LastSuccessfulRemediation.marker'
+
+# ============================================================
 # FUNCTION: ConvertFrom-WSLOutput
+#
 # Removes NULL characters sometimes present when Windows
 # PowerShell 5.1 captures output from wsl.exe.
 # ============================================================
@@ -148,6 +178,7 @@ try {
 
     # Keep the first returned version-information line for
     # concise Intune reporting. Do not depend on localized text.
+
     $BeforeSummary = (
         ($BeforeResult.Output -split "`r?`n" |
             Select-Object -First 1).Trim()
@@ -208,27 +239,68 @@ try {
     )
 
     # ========================================================
-    # REMEDIATION COMPLETED
+    # REPORT UPDATE RESULT
     # ========================================================
 
     if ([System.String]::IsNullOrWhiteSpace($UpdateResult.Output)) {
         Write-Output "After update: $AfterSummary"
     }
-  else {
-    $UpdateSummary = (
-        $UpdateResult.Output -replace '\s+', ' '
-    ).Trim()
-
-    if ($UpdateSummary.Length -gt 500) {
+    else {
         $UpdateSummary = (
-            $UpdateSummary.Substring(0, 500) + '...'
-        )
+            $UpdateResult.Output -replace '\s+', ' '
+        ).Trim()
+
+        if ($UpdateSummary.Length -gt 500) {
+            $UpdateSummary = (
+                $UpdateSummary.Substring(0, 500) + '...'
+            )
+        }
+
+        Write-Output "After update: $AfterSummary; UpdateResult=$UpdateSummary"
     }
 
-    Write-Output "After update: $AfterSummary; UpdateResult=$UpdateSummary"
-}
+    # ========================================================
+    # CREATE SUCCESSFUL REMEDIATION MARKER
+    #
+    # Do not create the marker until:
+    #
+    #   1. wsl.exe --update returned exit code 0
+    #   2. Post-update wsl.exe --version validation succeeded
+    #
+    # The marker's LastWriteTime is used by the associated
+    # detection script to determine when this remediation was
+    # last successfully completed.
+    # ========================================================
 
-    Write-Output 'Remediation completed successfully.'
+    if (-not (Test-Path -Path $MarkerDirectory -PathType Container)) {
+        New-Item `
+            -Path $MarkerDirectory `
+            -ItemType Directory `
+            -Force `
+            -ErrorAction Stop |
+            Out-Null
+    }
+
+    $MarkerContent = @"
+Remediation=WSLPlatformUpdate
+Status=Success
+Completed=$(Get-Date -Format 'yyyy-MM-ddTHH:mm:ssK')
+Before=$BeforeSummary
+After=$AfterSummary
+"@
+
+    Set-Content `
+        -Path $MarkerFile `
+        -Value $MarkerContent `
+        -Encoding UTF8 `
+        -Force `
+        -ErrorAction Stop
+
+    # ========================================================
+    # REMEDIATION COMPLETED
+    # ========================================================
+
+    Write-Output 'Remediation completed successfully. Success marker created.'
     exit 0
 }
 catch {
